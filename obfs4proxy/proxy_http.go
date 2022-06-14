@@ -33,7 +33,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/http/httputil"
 	"net/url"
 	"time"
 
@@ -63,57 +62,53 @@ func newHTTP(uri *url.URL, forward proxy.Dialer) (proxy.Dialer, error) {
 }
 
 func (s *httpProxy) Dial(network, addr string) (net.Conn, error) {
-	// Dial and create the http client connection.
-	c, err := s.forward.Dial("tcp", s.hostPort)
-	if err != nil {
-		return nil, err
-	}
-	conn := new(httpConn)
-	conn.httpConn = httputil.NewClientConn(c, nil) // nolint: staticcheck
-	conn.remoteAddr, err = net.ResolveTCPAddr(network, addr)
-	if err != nil {
-		conn.httpConn.Close()
+	var err error
+	var conn httpConn
+
+	conn.httpConn = http.DefaultClient
+	if conn.remoteAddr, err = net.ResolveTCPAddr(network, addr); err != nil {
 		return nil, err
 	}
 
 	// HACK HACK HACK HACK.  http.ReadRequest also does this.
 	reqURL, err := url.Parse("http://" + addr)
 	if err != nil {
-		conn.httpConn.Close()
 		return nil, err
 	}
 	reqURL.Scheme = ""
 
 	req, err := http.NewRequest("CONNECT", reqURL.String(), nil)
 	if err != nil {
-		conn.httpConn.Close()
 		return nil, err
 	}
 	req.Close = false
 	if s.haveAuth {
 		// SetBasicAuth doesn't quite do what is appropriate, because
 		// the correct header is `Proxy-Authorization`.
-		req.Header.Set("Proxy-Authorization", "Basic " + base64.StdEncoding.EncodeToString([]byte(s.username+":"+s.password)))
+		req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(s.username+":"+s.password)))
 	}
 	req.Header.Set("User-Agent", "")
 
 	resp, err := conn.httpConn.Do(req)
-	if err != nil && err != httputil.ErrPersistEOF { // nolint: staticcheck
-		conn.httpConn.Close()
+	if err != nil { // nolint: staticcheck
 		return nil, err
 	}
 	if resp.StatusCode != 200 {
-		conn.httpConn.Close()
 		return nil, fmt.Errorf("proxy error: %s", resp.Status)
 	}
 
-	conn.hijackedConn, conn.staleReader = conn.httpConn.Hijack()
-	return conn, nil
+	var w http.ResponseWriter
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		return nil, fmt.Errorf("%d proxy doesn't support hijacking", http.StatusInternalServerError)
+	}
+	conn.hijackedConn, _, err = hj.Hijack()
+	return &conn, nil
 }
 
 type httpConn struct {
 	remoteAddr   *net.TCPAddr
-	httpConn     *httputil.ClientConn // nolint: staticcheck
+	httpConn     *http.Client
 	hijackedConn net.Conn
 	staleReader  *bufio.Reader
 }
